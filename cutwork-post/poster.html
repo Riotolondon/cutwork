@@ -59,7 +59,7 @@ textarea{min-height:110px;resize:vertical}
 <header><div class="wrap"><span class="brand"><svg viewBox="0 0 256 256" aria-hidden="true"><path fill="#F4F2EE" d="M36 76a40 40 0 0 1 40-40h4l44 164v20H76a40 40 0 0 1-40-40z"/><path fill="#FF4F1A" d="M96 18h62l48 184h-62z"/><path fill="#F4F2EE" d="M174 36h6a40 40 0 0 1 40 40v104a40 40 0 0 1-24 37z"/></svg>CUTWORK</span><span class="mute" style="color:#aaa">Poster</span></div></header>
 <main class="wrap">
   <h1>Post to TikTok</h1>
-  <p class="mute" style="margin:0 0 18px">Choose one of your clips, write the caption, choose who can see it, then post.</p>
+  <p class="mute" style="margin:0 0 18px">Choose one of your clips, write the caption, choose who can see it, then post now or schedule it.</p>
 
   <!-- account -->
   <section class="card" id="acctCard">
@@ -131,6 +131,18 @@ textarea{min-height:110px;resize:vertical}
           </div>
         </div>
 
+        <div class="field">
+          <label style="margin-bottom:2px">When to post</label>
+          <div class="checks">
+            <label><input type="radio" name="when" id="whenNow" checked> Now</label>
+            <label><input type="radio" name="when" id="whenLater"> Later, at a time I choose</label>
+          </div>
+          <div class="sub hidden" id="laterOpts">
+            <input type="datetime-local" id="at" style="padding:9px;border:1px solid var(--line);border-radius:8px;font:inherit">
+            <div class="note">This computer posts it at that time, with the caption and settings above. Keep it on and online.</div>
+          </div>
+        </div>
+
         <div class="declare" id="declare"></div>
         <span class="tip" id="postTip"><button class="primary" id="postBtn" disabled>Post</button></span>
         <div class="err" id="postErr"></div>
@@ -140,6 +152,14 @@ textarea{min-height:110px;resize:vertical}
         <h2 id="statusTitle">Posting</h2>
         <p class="mute" style="margin:0 0 10px">After publishing, it may take a few minutes for the video to process and appear on your TikTok profile.</p>
         <div class="log" id="log"></div>
+      </div>
+
+      <div class="card" id="schedCard">
+        <h2>Scheduled posts</h2>
+        <div class="notice hidden" id="runnerOff">Scheduled posting is off on this computer, so scheduled clips will not go out.
+          <button id="runnerBtn" style="margin-left:8px">Turn it on</button></div>
+        <div id="sched" class="clips" style="margin-top:8px"></div>
+        <div class="err" id="schedErr"></div>
       </div>
     </section>
   </div>
@@ -188,6 +208,7 @@ async function loadAccount() {
     $(lbl).title = acct[k] ? 'Turned off in your TikTok settings' : '';
   }
   loadClips();
+  loadSchedule();
   update();
 }
 
@@ -229,19 +250,52 @@ function update() {
   const b2 = $('branded').checked, y2 = $('yourBrand').checked;
   const label = b2 ? "Your video will be labeled as 'Paid partnership'" : y2 ? "Your video will be labeled as 'Promotional content'" : '';
   $('labelNotice').textContent = label; $('labelNotice').classList.toggle('hidden', !label);
-  $('declare').innerHTML = disclose && b2 ? `By posting, you agree to TikTok's ${BCP} and ${MUC}.` : `By posting, you agree to TikTok's ${MUC}.`;
+  const later = $('whenLater').checked;
+  $('laterOpts').classList.toggle('hidden', !later);
+  $('postBtn').textContent = later ? 'Schedule post' : 'Post';
+  const verb = later ? 'scheduling' : 'posting';
+  $('declare').innerHTML = disclose && b2 ? `By ${verb}, you agree to TikTok's ${BCP} and ${MUC}.` : `By ${verb}, you agree to TikTok's ${MUC}.`;
   // can we post?
   let why = '';
+  const atMs = $('at').value ? new Date($('at').value).getTime() : NaN;
   if (!clip) why = 'Choose a clip.';
   else if (clipDur && acct.max_duration && clipDur > acct.max_duration) why = `This clip is ${Math.round(clipDur)} s long; your account can post up to ${acct.max_duration} s.`;
   else if (!priv) why = 'Choose who can see this post.';
   else if (disclose && !y2 && !b2) why = 'You need to indicate if your content promotes yourself, a third party, or both.';
+  else if (later && !(atMs > Date.now())) why = 'Choose a date and time in the future.';
   $('durErr').textContent = clip && clipDur && acct.max_duration && clipDur > acct.max_duration ? why : '';
   $('postBtn').disabled = !!why || busy;
   $('postTip').title = why;
 }
 
-for (const id of ['title', 'privacy', 'allowComment', 'allowDuet', 'allowStitch', 'disclose', 'yourBrand', 'branded']) {
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+const STATUS = {pending: 'Waiting', posting: 'Posting now', posted: 'Posted', failed: 'Failed'};
+async function loadSchedule() {
+  let j;
+  try { j = await api('/api/schedule'); } catch (e) { $('schedErr').textContent = e.message; return; }
+  $('runnerOff').classList.toggle('hidden', j.runner);
+  $('sched').innerHTML = j.items.map(e => `<div class="clip" style="cursor:default;flex-wrap:wrap">
+      <b>${esc(e.at_text)} · ${esc(e.name)}</b>
+      <span>${STATUS[e.status] || esc(e.status)} · ${esc(LABELS[e.privacy] || e.privacy || '')}
+      ${e.status === 'pending' ? `<button data-id="${esc(e.id)}" style="margin-left:8px;padding:3px 9px">Cancel</button>` : ''}</span>
+      ${e.error && e.status !== 'posted' ? `<div class="err" style="flex-basis:100%;margin:2px 0 0">${esc(e.error)}</div>` : ''}</div>`).join('')
+    || '<div class="clip" style="cursor:default">Nothing scheduled.</div>';
+  $('sched').querySelectorAll('button[data-id]').forEach(b => b.onclick = async () => {
+    if (!confirm('Cancel this scheduled post?')) return;
+    await api('/api/schedule/cancel', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id: b.dataset.id})})
+      .catch(e => $('schedErr').textContent = e.message);
+    loadSchedule();
+  });
+}
+$('runnerBtn').onclick = async () => {
+  $('runnerBtn').disabled = true;
+  await api('/api/schedule/install', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'})
+    .catch(e => $('schedErr').textContent = e.message);
+  $('runnerBtn').disabled = false; loadSchedule();
+};
+setInterval(loadSchedule, 30000);
+
+for (const id of ['title', 'privacy', 'allowComment', 'allowDuet', 'allowStitch', 'disclose', 'yourBrand', 'branded', 'whenNow', 'whenLater', 'at']) {
   $(id).addEventListener('input', update); $(id).addEventListener('change', update);
 }
 
@@ -262,6 +316,17 @@ $('postBtn').onclick = async () => {
   const body = {path: clip.path, title: $('title').value, privacy: $('privacy').value,
     allow_comment: $('allowComment').checked, allow_duet: $('allowDuet').checked, allow_stitch: $('allowStitch').checked,
     disclose: $('disclose').checked, your_brand: $('yourBrand').checked, branded: $('branded').checked, consent: true};
+  if ($('whenLater').checked) {
+    body.at = new Date($('at').value).getTime() / 1000;
+    try {
+      const r = await api('/api/schedule', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      $('postErr').textContent = '';
+      $('statusCard').classList.remove('hidden'); $('statusTitle').textContent = 'Scheduled';
+      $('log').textContent = `${clip.name} will be posted at ${r.at_text}.`;
+      loadSchedule();
+    } catch (e) { $('postErr').textContent = e.message; }
+    busy = false; update(); return;
+  }
   let job;
   try { job = (await api('/api/post', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})).job; }
   catch (e) { $('postErr').textContent = e.message; busy = false; update(); return; }

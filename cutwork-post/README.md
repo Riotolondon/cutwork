@@ -23,6 +23,30 @@ disclosure, and TikTok's consent wording above the Post button. Use this window 
 
 Clips posted to TikTok must not carry the CUTWORK watermark: TikTok's rules forbid promotional watermarks or logos.
 
+## Scheduled posts
+
+Queue clips to go out later, by themselves:
+
+```
+python post.py schedule install                      turn it on once (a Windows scheduled task, every 15 minutes)
+python post.py schedule add clip.mp4 --at "2026-12-08 18:15" --caption "..."
+python post.py schedule add a.mp4 b.mp4 c.mp4 --at "2026-12-08 18:15" --every 1d --caption-file captions.json
+python post.py schedule list                         what is waiting, posted or failed
+python post.py schedule cancel ID                    or: retry ID
+python post.py schedule uninstall                    turn it off (the queue is kept)
+```
+
+In the posting window, choose **Later, at a time I choose** under *When to post*; the *Scheduled posts* card lists the
+queue with a Cancel button, and offers to turn scheduling on if it is off. Times are this computer's local time.
+`--caption-file` takes a text file (one caption for all) or a `.json` file of `{"clip file name": "caption"}`.
+
+- The queue lives in `schedule.json`, and every run is written to `schedule.log`.
+- One post goes out per run. If the laptop was off, overdue posts follow one every 15 minutes, not all at once.
+- The task wakes the laptop from sleep, but the laptop must be on, signed in and online.
+- A post that fails is tried again every hour, up to a day after its time, then it is marked failed (`schedule retry ID`).
+- Scheduled TikTok posts use the privacy chosen when they were scheduled (`TIKTOK_PRIVACY` by default). Until the
+  Direct Post audit passes, the TikTok account itself must be private or every post fails.
+
 ## Set up once
 
 Run `python post.py check` first. It prints the two redirect addresses you need below.

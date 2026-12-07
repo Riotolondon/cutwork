@@ -22,3 +22,7 @@ cutwork-post/.env
 cutwork-post/tokens.json
 cutwork-post/tokens.tmp
 cutwork-post/posted.jsonl
+cutwork-post/schedule.json
+cutwork-post/schedule.tmp
+cutwork-post/schedule.lock
+cutwork-post/schedule.log

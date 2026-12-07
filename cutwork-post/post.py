@@ -10,6 +10,8 @@ Commands:
   python post.py auth tiktok                    sign in once (opens the browser)
   python post.py post CLIP.mp4 --caption "..."  post one clip to both (or --to instagram / --to tiktok)
   python post.py history                        what has been posted
+  python post.py schedule add CLIP... --at "2026-12-08 18:30" [--every 6h] --caption "..."
+  python post.py schedule list | cancel ID | retry ID | run | install | uninstall
 
 Instagram only accepts a video from a public web address, so while a clip is being posted it is served from this
 computer through Tailscale Funnel on port 8443 at a random, one-off path, and the port is closed again afterwards.
@@ -526,6 +528,289 @@ def post_tiktok(clip, caption, privacy=None, allow_comment=True, allow_duet=True
         time.sleep(8)
 
 
+# ------------------------------------------------------------------------------------------------ scheduled posts
+SCHEDULE_FILE = HERE / "schedule.json"
+SCHEDULE_LOCK = HERE / "schedule.lock"
+SCHEDULE_LOG = HERE / "schedule.log"
+TASK_NAME = "CUTWORK scheduled posts"
+RETRY_EVERY = 3600            # a failed scheduled post is tried again an hour later...
+GIVE_UP_AFTER = 24 * 3600     # ...until a day after its time, then it is marked failed
+TIME_FMT = "%Y-%m-%d %H:%M"
+
+
+def parse_when(text):
+    """'2026-12-08 18:30' (this computer's local time) -> epoch seconds."""
+    try:
+        return time.mktime(time.strptime(text.strip(), TIME_FMT))
+    except (ValueError, OverflowError):
+        raise PostError(f"'{text}' is not a time like 2026-12-08 18:30.")
+
+
+def show_time(ts):
+    return time.strftime(TIME_FMT, time.localtime(ts))
+
+
+def parse_every(text):
+    """'90m', '6h', '1d' -> seconds."""
+    text = (text or "").strip().lower()
+    units = {"m": 60, "h": 3600, "d": 86400}
+    try:
+        n = float(text[:-1])
+        if text[-1] not in units or n <= 0:
+            raise ValueError
+    except (ValueError, IndexError):
+        raise PostError(f"'{text}' is not a gap like 90m, 6h or 1d.")
+    return n * units[text[-1]]
+
+
+class ScheduleLock:
+    """Only one process changes schedule.json at a time (the runner, the poster window, the command line)."""
+
+    def __enter__(self):
+        deadline = time.time() + 30
+        while True:
+            try:
+                fd = os.open(SCHEDULE_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, str(os.getpid()).encode())
+                os.close(fd)
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - SCHEDULE_LOCK.stat().st_mtime > 600:     # left behind by a crash
+                        SCHEDULE_LOCK.unlink()
+                        continue
+                except OSError:
+                    continue
+                if time.time() > deadline:
+                    raise PostError("The schedule is busy (schedule.lock). Try again in a minute.")
+                time.sleep(0.3)
+
+    def __exit__(self, *exc):
+        try:
+            SCHEDULE_LOCK.unlink()
+        except OSError:
+            pass
+
+
+def load_schedule():
+    try:
+        items = json.loads(SCHEDULE_FILE.read_text(encoding="utf-8"))
+        return items if isinstance(items, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def save_schedule(items):
+    tmp = SCHEDULE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, indent=1, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, SCHEDULE_FILE)
+
+
+def schedule_entry(clip, when, caption, platform="tiktok", privacy=None, allow_comment=True, allow_duet=True,
+                   allow_stitch=True, brand_organic=False, brand_content=False):
+    """Add one post to the queue and return it. The caller has already checked the clip and the options."""
+    if platform not in ("tiktok", "instagram"):
+        raise PostError(f"Unknown platform: {platform}")
+    clip = Path(clip).expanduser().resolve()
+    if not clip.is_file():
+        raise PostError(f"Clip not found: {clip}")
+    if len(caption) > 2200:
+        raise PostError("The caption must be at most 2,200 characters.")
+    entry = {"id": secrets.token_hex(4), "clip": str(clip), "platform": platform, "caption": caption,
+             "privacy": privacy if platform == "tiktok" else None,
+             "allow_comment": bool(allow_comment), "allow_duet": bool(allow_duet), "allow_stitch": bool(allow_stitch),
+             "brand_organic": bool(brand_organic), "brand_content": bool(brand_content),
+             "at": float(when), "status": "pending", "attempts": 0, "next_try": float(when), "error": None,
+             "created": time.time()}
+    with ScheduleLock():
+        items = load_schedule()
+        items.append(entry)
+        save_schedule(items)
+    return entry
+
+
+def schedule_update(entry_id, **changes):
+    with ScheduleLock():
+        items = load_schedule()
+        for e in items:
+            if e["id"] == entry_id:
+                e.update(changes)
+                save_schedule(items)
+                return e
+    raise PostError(f"No scheduled post with id {entry_id}. See: python post.py schedule list")
+
+
+def runlog(msg):
+    say(msg)
+    try:
+        with SCHEDULE_LOG.open("a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}\n")
+    except OSError:
+        pass
+
+
+def run_due(limit=1):
+    """Post what is due. One post per run by default, so a backlog (laptop was off) goes out spread over the runs."""
+    now = time.time()
+    with ScheduleLock():
+        items = load_schedule()
+        for e in items:     # a post left 'posting' by a crash goes back in the queue
+            if e["status"] == "posting" and now - e.get("started", 0) > 3600:
+                e["status"] = "pending"
+        due = sorted((e for e in items if e["status"] == "pending" and e["next_try"] <= now), key=lambda e: e["at"])
+        due = due[:limit]
+        for e in due:
+            e.update(status="posting", started=now)
+        save_schedule(items)
+    posted = 0
+    for e in due:
+        clip = Path(e["clip"])
+        runlog(f"[{e['id']}] {e['platform']}: {clip.name} (due {show_time(e['at'])})")
+        try:
+            if not clip.is_file():
+                raise PostError(f"The clip is no longer there: {clip}")
+            if already_posted(clip, e["platform"]):
+                schedule_update(e["id"], status="posted", error=None, result={"note": "already posted before"})
+                runlog(f"[{e['id']}] already posted before; marked done")
+                continue
+            if e["platform"] == "tiktok":
+                res = post_tiktok(clip, e["caption"], privacy=e.get("privacy"), allow_comment=e["allow_comment"],
+                                  allow_duet=e["allow_duet"], allow_stitch=e["allow_stitch"],
+                                  brand_organic=e["brand_organic"], brand_content=e["brand_content"], progress=runlog)
+            else:
+                res = post_instagram(clip, e["caption"])
+            log_post({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "clip": str(clip.resolve()), "platform": e["platform"],
+                      "ok": True, "caption": e["caption"], "privacy": e.get("privacy"), "scheduled": e["id"], **res})
+            schedule_update(e["id"], status="posted", error=None, posted_at=time.time(), result=res)
+            runlog(f"[{e['id']}] posted  {res.get('url') or res.get('status') or ''}")
+            posted += 1
+        except Exception as ex:     # noqa: BLE001  one bad post must not stop the queue
+            msg = str(ex) if isinstance(ex, PostError) else f"{type(ex).__name__}: {ex}"
+            attempts = e.get("attempts", 0) + 1
+            give_up = time.time() - e["at"] > GIVE_UP_AFTER or not clip.is_file()
+            schedule_update(e["id"], status="failed" if give_up else "pending", attempts=attempts, error=msg,
+                            next_try=time.time() + RETRY_EVERY)
+            log_post({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "clip": str(clip), "platform": e["platform"],
+                      "ok": False, "error": msg, "scheduled": e["id"]})
+            runlog(f"[{e['id']}] FAILED ({'gave up' if give_up else 'will try again in an hour'}): {msg}")
+    return posted
+
+
+def _powershell(script):
+    return subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", timeout=120,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _ps_quote(s):
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def runner_installed():
+    if os.name != "nt":
+        return False
+    r = _powershell(f"if (Get-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} -ErrorAction SilentlyContinue) {{ 'yes' }}")
+    return "yes" in r.stdout
+
+
+def install_runner(minutes=15):
+    """A Windows scheduled task that runs `post.py schedule run` every few minutes, without a window."""
+    if os.name != "nt":
+        raise PostError("Installing the runner is for Windows. Elsewhere, run `python post.py schedule run` from cron.")
+    exe = Path(sys.executable)
+    pyw = exe.with_name("pythonw.exe")
+    exe = pyw if pyw.is_file() else exe
+    argument = '"' + str(HERE / "post.py") + '" schedule run'
+    script = (
+        f"$a = New-ScheduledTaskAction -Execute {_ps_quote(exe)} -Argument {_ps_quote(argument)} "
+        f"-WorkingDirectory {_ps_quote(HERE)};"
+        f"$t = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes {int(minutes)}) "
+        f"-RepetitionDuration (New-TimeSpan -Days 3650);"
+        "$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+        "-WakeToRun -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 1);"
+        f"Register-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} -Action $a -Trigger $t -Settings $s "
+        "-Description 'Posts CUTWORK clips that are due (cutwork-post/schedule.json).' -Force | Out-Null; 'ok'")
+    r = _powershell(script)
+    if "ok" not in r.stdout:
+        raise PostError("Windows did not create the scheduled task: " + (r.stderr or r.stdout).strip()[:400])
+
+
+def uninstall_runner():
+    _powershell(f"Unregister-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} -Confirm:$false -ErrorAction SilentlyContinue")
+
+
+def cmd_schedule(args):
+    act = args.action
+    if act == "list":
+        items = load_schedule()
+        if not args.all:
+            items = [e for e in items if e["status"] in ("pending", "posting", "failed")]
+        if not items:
+            say("Nothing scheduled." + ("" if args.all else " (add --all to include finished ones)"))
+        for e in sorted(items, key=lambda e: e["at"]):
+            extra = e.get("error") if e["status"] in ("failed", "pending") and e.get("error") else ""
+            say(f"{e['id']}  {show_time(e['at'])}  {e['platform']:9} {e['status']:8} {e.get('privacy') or '':18} "
+                f"{Path(e['clip']).name}" + (f"\n          last error: {extra}" if extra else ""))
+        say(f"\nScheduled posting runner: {'on' if runner_installed() else 'OFF (python post.py schedule install)'}")
+        return 0
+    if act == "add":
+        if not args.clips:
+            raise PostError("Name at least one clip.")
+        start = parse_when(args.at) if args.at else None
+        if start is None:
+            raise PostError("Say when with --at \"YYYY-MM-DD HH:MM\".")
+        gap = parse_every(args.every) if args.every else 0
+        if len(args.clips) > 1 and not gap:
+            raise PostError("For several clips, also say the gap between them, e.g. --every 6h.")
+        captions = {}
+        if args.caption_file:
+            raw = Path(args.caption_file).read_text(encoding="utf-8")
+            captions = json.loads(raw) if args.caption_file.lower().endswith(".json") else {"*": raw.strip()}
+        targets = [t.strip().lower() for t in args.to.split(",") if t.strip()]
+        for i, c in enumerate(args.clips):
+            cap = captions.get(Path(c).name) or captions.get("*") or args.caption or ""
+            for platform in targets:
+                e = schedule_entry(c, start + i * gap, cap, platform=platform,
+                                   privacy=args.privacy or load_env().get("TIKTOK_PRIVACY") or "SELF_ONLY",
+                                   allow_comment=not args.no_comment, allow_duet=not args.no_duet,
+                                   allow_stitch=not args.no_stitch)
+                say(f"Scheduled {e['id']}: {Path(c).name} -> {platform} at {show_time(e['at'])}")
+        if start < time.time():
+            say("  (that time has already passed, so it goes out on the next run)")
+        if not runner_installed():
+            say("\nThe runner is not on yet, so nothing will post by itself. Turn it on: python post.py schedule install")
+        return 0
+    if act == "cancel":
+        e = schedule_update(args.id, status="cancelled")
+        say(f"Cancelled {e['id']}: {Path(e['clip']).name}")
+        return 0
+    if act == "retry":
+        e = schedule_update(args.id, status="pending", next_try=time.time(), attempts=0, error=None,
+                            at=max(time.time(), float(load_schedule_entry(args.id)["at"])))
+        say(f"{e['id']} goes out on the next run.")
+        return 0
+    if act == "run":
+        run_due(limit=args.limit)
+        return 0
+    if act == "install":
+        install_runner(args.minutes)
+        say(f"Scheduled posting is on: Windows checks the queue every {args.minutes} minutes "
+            "(it wakes the laptop from sleep, but the laptop must be on and online).")
+        return 0
+    if act == "uninstall":
+        uninstall_runner()
+        say("Scheduled posting is off. The queue is kept.")
+        return 0
+    raise PostError(f"Unknown schedule action: {act}")
+
+
+def load_schedule_entry(entry_id):
+    for e in load_schedule():
+        if e["id"] == entry_id:
+            return e
+    raise PostError(f"No scheduled post with id {entry_id}.")
+
+
 # ------------------------------------------------------------------------------------------------ commands
 def log_post(entry):
     with LOG_FILE.open("a", encoding="utf-8") as f:
@@ -630,6 +915,28 @@ def main(argv=None):
     p.add_argument("--again", action="store_true", help="post even if this clip was posted there before")
     p.add_argument("--dry-run", action="store_true")
     sub.add_parser("history", help="list what has been posted")
+    s = sub.add_parser("schedule", help="post clips later, by themselves")
+    ss = s.add_subparsers(dest="action", required=True)
+    sa = ss.add_parser("add", help="queue one or more clips")
+    sa.add_argument("clips", nargs="+")
+    sa.add_argument("--at", required=True, help='first post time, local: "2026-12-08 18:30"')
+    sa.add_argument("--every", help="gap between several clips: 90m, 6h, 1d")
+    sa.add_argument("--caption", default="")
+    sa.add_argument("--caption-file", help="text file (one caption for all) or .json {clip file name: caption}")
+    sa.add_argument("--to", default="tiktok", help="tiktok, instagram or both (comma-separated)")
+    sa.add_argument("--privacy", help="TikTok privacy (default: TIKTOK_PRIVACY in .env)")
+    sa.add_argument("--no-comment", action="store_true")
+    sa.add_argument("--no-duet", action="store_true")
+    sa.add_argument("--no-stitch", action="store_true")
+    sl = ss.add_parser("list", help="what is queued")
+    sl.add_argument("--all", action="store_true", help="include posted and cancelled")
+    ss.add_parser("cancel").add_argument("id")
+    ss.add_parser("retry", help="try a failed post again on the next run").add_argument("id")
+    sr = ss.add_parser("run", help="post what is due now (the scheduled task runs this)")
+    sr.add_argument("--limit", type=int, default=1)
+    si = ss.add_parser("install", help="turn on scheduled posting (Windows scheduled task)")
+    si.add_argument("--minutes", type=int, default=15)
+    ss.add_parser("uninstall", help="turn off scheduled posting")
     args = ap.parse_args(argv)
     try:
         if args.cmd == "check":
@@ -642,6 +949,8 @@ def main(argv=None):
             return cmd_post(args)
         if args.cmd == "history":
             return cmd_history(args)
+        if args.cmd == "schedule":
+            return cmd_schedule(args)
     except PostError as e:
         say(f"\n  {e}")
         return 1

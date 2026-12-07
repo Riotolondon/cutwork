@@ -208,6 +208,11 @@ class Handler(BaseHTTPRequestHandler):
             if not p:
                 return self.send_error(404)
             self._send_file(p)
+        elif u.path == "/api/schedule":
+            items = [dict(e, name=Path(e["clip"]).name, at_text=post.show_time(e["at"])) for e in post.load_schedule()
+                     if e["status"] != "cancelled"]
+            items.sort(key=lambda e: (e["status"] == "posted", e["at"] if e["status"] != "posted" else -e["at"]))
+            self._json({"items": items[:60], "runner": post.runner_installed()})
         elif u.path.startswith("/api/job/"):
             job = JOBS.get(u.path.rsplit("/", 1)[-1])
             self._json(job or {"state": "missing"}, 200 if job else 404)
@@ -276,6 +281,41 @@ class Handler(BaseHTTPRequestHandler):
             JOBS[jid] = {"state": "running", "log": [], "clip": clip.name}
             threading.Thread(target=run_post, args=(JOBS[jid], clip, body), daemon=True).start()
             return self._json({"job": jid})
+        if path == "/api/schedule":
+            acct = account()
+            if not acct.get("connected") or acct.get("error"):
+                return self._json({"error": acct.get("error") or "Connect your TikTok account first."}, 400)
+            clip, err = validate(body, acct)
+            if err:
+                return self._json({"error": err}, 400)
+            try:
+                at = float(body.get("at"))
+            except (TypeError, ValueError):
+                return self._json({"error": "Choose the date and time to post."}, 400)
+            if at < time.time() - 60:
+                return self._json({"error": "That time has already passed."}, 400)
+            if at > time.time() + 90 * 86400:
+                return self._json({"error": "Choose a time within the next 90 days."}, 400)
+            try:
+                e = post.schedule_entry(clip, at, body["title"], privacy=body["privacy"],
+                                        allow_comment=body["allow_comment"], allow_duet=body["allow_duet"],
+                                        allow_stitch=body["allow_stitch"], brand_organic=body["your_brand"],
+                                        brand_content=body["branded"])
+            except post.PostError as ex:
+                return self._json({"error": str(ex)}, 400)
+            return self._json({"ok": True, "id": e["id"], "at_text": post.show_time(e["at"])})
+        if path == "/api/schedule/cancel":
+            try:
+                post.schedule_update(str(body.get("id", "")), status="cancelled")
+            except post.PostError as ex:
+                return self._json({"error": str(ex)}, 400)
+            return self._json({"ok": True})
+        if path == "/api/schedule/install":
+            try:
+                post.install_runner()
+            except post.PostError as ex:
+                return self._json({"error": str(ex)}, 400)
+            return self._json({"ok": True})
         self.send_error(404)
 
 
